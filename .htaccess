@@ -1,17 +1,21 @@
-# Usado apenas quando o repositório inteiro fica dentro da raiz pública (ex.: public_html).
-# Tudo é direcionado para public/; pastas internas, .git e documentação ficam inacessíveis.
-# Quando a raiz do domínio já aponta para public/, public/.htaccess assume o controle.
+# A raiz do repositório é a raiz pública do site. Só index.php, api.php, install.php e assets/ são públicos.
+DirectoryIndex index.php
+
+# Bloqueia .git e as pastas internas (cada uma também tem o próprio .htaccess de bloqueio).
 <IfModule mod_alias.c>
     RedirectMatch 404 "/\.git"
 </IfModule>
-
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteRule ^public(/|$) - [L]
-    RewriteRule ^(.*)$ public/$1 [L]
+    RewriteRule ^(app|bin|config|database|storage|tests)(/|$) - [F,L]
 </IfModule>
 
-<FilesMatch "(^\.|\.(md|sql|log|lock|json|sh|bak|old|dist)$)">
+# Necessário para a proteção por senha (http_auth) quando o PHP roda em CGI/FPM.
+<IfModule mod_setenvif.c>
+    SetEnvIf Authorization "(.+)" HTTP_AUTHORIZATION=$1
+</IfModule>
+
+<FilesMatch "(^\.|\.(md|sql|log|ini|lock|json|sh|bak|old|dist)$|^error_log$|^wemart-panel-config\.php$)">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>
@@ -20,3 +24,19 @@
         Deny from all
     </IfModule>
 </FilesMatch>
+
+<IfModule mod_mime.c>
+    AddType font/woff2 .woff2
+    AddType text/javascript .js
+</IfModule>
+
+# O navegador sempre revalida CSS/JS, então um "git pull" aparece na hora.
+<IfModule mod_headers.c>
+    <FilesMatch "\.(js|css)$">
+        Header set Cache-Control "no-cache"
+    </FilesMatch>
+    <FilesMatch "\.(woff2|svg|png)$">
+        Header set Cache-Control "public, max-age=604800"
+    </FilesMatch>
+    Header set X-Content-Type-Options "nosniff"
+</IfModule>

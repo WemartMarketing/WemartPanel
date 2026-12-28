@@ -6,7 +6,7 @@ declare(strict_types=1);
  * Instalação pelo navegador. Só cria tabelas com a "install_key" definida na configuração.
  * Depois de instalar, deixe install_key vazia: a página volta a responder 404.
  */
-require __DIR__ . '/../app/bootstrap.php';
+require __DIR__ . '/app/bootstrap.php';
 
 use Wemart\Painel\Support\{AccessGuard, Config, Crypto, Database, Logger, Requirements, SetupError};
 

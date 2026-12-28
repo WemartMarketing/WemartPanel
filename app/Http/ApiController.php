@@ -23,7 +23,7 @@ use Wemart\Painel\Support\Logger;
 use Wemart\Painel\Support\SetupError;
 use Wemart\Painel\Support\UserError;
 
-/** API JSON consumida pelo próprio painel (public/api.php?action=...). */
+/** API JSON consumida pelo próprio painel (api.php?action=...). */
 final class ApiController
 {
     private const READ = ['accounts.list', 'accounts.log', 'dashboard.load', 'classification.get'];

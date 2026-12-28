@@ -19,38 +19,32 @@ Painel de campanhas da Meta Ads para várias contas de anúncios: investimento, 
 
 ### 2. Código
 
-O ideal é clonar **fora** de `public_html`. Pelo Terminal do cPanel ou SSH:
+O `index.php` fica na raiz do repositório, então a pasta clonada **é** a pasta do site. Pelo Terminal do cPanel ou SSH, com `public_html` vazia (faça backup do que houver nela):
 
 ```bash
-cd ~ && git clone https://github.com/WemartMarketing/WemartPanel.git wemartpanel
+cd ~/public_html && git clone -b main https://github.com/WemartMarketing/WemartPanel.git .
 ```
 
-Se o repositório for privado, cadastre antes uma *deploy key* (SSH) somente leitura no GitHub e use o endereço `git@github.com:WemartMarketing/WemartPanel.git`. Também é possível clonar pelo **Git Version Control** do cPanel.
+Para usar um subdomínio, clone em uma pasta própria, como `~/wemartpanel`, e aponte a raiz do subdomínio para ela. Nesse caso, troque `~/public_html` por essa pasta nos comandos abaixo.
 
-### 3. Raiz pública
+Se o repositório for privado, cadastre antes uma *deploy key* (SSH) somente leitura no GitHub e use o endereço `git@github.com:WemartMarketing/WemartPanel.git`.
 
-Escolha **uma** opção:
+### 3. Conferir as pastas internas
 
-| Opção | Quando usar | Como fazer |
-| --- | --- | --- |
-| **A. Subdomínio (recomendada)** | Ex.: `painel.seudominio.com.br` | Em **Domains**, crie o subdomínio com a raiz do documento em `wemartpanel/public`. |
-| **B. Link simbólico** | O painel é o único site do domínio principal | Faça backup de `public_html`, renomeie-a e crie o link: `ln -s ~/wemartpanel/public ~/public_html` |
-| **C. Repositório em `public_html`** | A e B não são possíveis | Clone direto em `public_html` (vazia). O `.htaccess` da raiz direciona tudo para `public/` e bloqueia as pastas internas. |
-
-Limitação da opção C: os arquivos internos ficam dentro da raiz pública, protegidos apenas pelas regras do Apache. Depois de instalar, confirme que `https://seudominio/config/config.example.php` responde 403 ou 404.
+As pastas `app`, `bin`, `config`, `database`, `storage`, `tests` e `.git` ficam dentro da raiz pública e são protegidas pelo `.htaccess`. Depois de publicar, confirme que `https://seudominio/config/config.example.php` e `https://seudominio/.git/config` respondem 403 ou 404.
 
 ### 4. Configuração e segredos
 
-O arquivo de configuração fica na pasta **acima** do repositório, fora da raiz pública e do Git:
+O arquivo de configuração fica na pasta **acima** do repositório, fora da raiz pública e do Git. Com o site em `public_html`, é a sua pasta pessoal (`~`):
 
 ```bash
-cp ~/wemartpanel/config/config.example.php ~/wemart-panel-config.php && chmod 600 ~/wemart-panel-config.php
+cp ~/public_html/config/config.example.php ~/wemart-panel-config.php && chmod 600 ~/wemart-panel-config.php
 ```
 
 Gere a chave de criptografia:
 
 ```bash
-php ~/wemartpanel/bin/generate-key.php
+php ~/public_html/bin/generate-key.php
 ```
 
 Edite `wemart-panel-config.php` e preencha `db`, `encryption_key` e a proteção de acesso (seção seguinte).
@@ -59,7 +53,7 @@ Edite `wemart-panel-config.php` e preencha `db`, `encryption_key` e a proteção
 
 Sem Terminal: copie o arquivo pelo Gerenciador de Arquivos e abra `https://seudominio/install.php`. Enquanto não existe configuração, a página mostra uma chave recém-gerada.
 
-O painel procura a configuração nesta ordem: variável de ambiente `WEMART_PANEL_CONFIG`; `wemart-panel-config.php` na pasta acima do repositório; `config/config.php`. Se o repositório estiver em uma *subpasta* de `public_html`, a pasta de cima também é pública: prefira a opção A ou defina a variável de ambiente.
+O painel procura a configuração nesta ordem: variável de ambiente `WEMART_PANEL_CONFIG`; `wemart-panel-config.php` na pasta acima do repositório; `config/config.php`. Se o repositório estiver em uma *subpasta* de `public_html`, a pasta de cima também é pública: use `config/config.php`, que é bloqueado e ignorado pelo Git, ou defina a variável de ambiente.
 
 ### 5. Tabelas
 
@@ -70,7 +64,7 @@ Use **uma** das formas. Todas podem ser repetidas sem apagar dados:
 - **Terminal**:
 
 ```bash
-php ~/wemartpanel/bin/install.php
+php ~/public_html/bin/install.php
 ```
 
 Se o Terminal usar outra versão de PHP, chame a versão desejada, por exemplo `/opt/cpanel/ea-php82/root/usr/bin/php`.
@@ -84,7 +78,7 @@ Pastas `755`, arquivos `644` e configuração `600`. Apenas `storage/logs` preci
 O painel não tem login. Sem proteção, **qualquer pessoa com o endereço vê os dados e pode remover contas**. Os tokens nunca são exibidos, mas os números sim. Gere o hash de uma senha forte:
 
 ```bash
-php ~/wemartpanel/bin/hash-password.php
+php ~/public_html/bin/hash-password.php
 ```
 
 Preencha na configuração, usando aspas simples porque o hash contém `$`:
@@ -127,12 +121,12 @@ A versão (`v27.0`), os endpoints e os campos ficam em `app/Meta/MetaApi.php`. A
 ## Atualizar o site
 
 ```bash
-cd ~/wemartpanel && git pull
+cd ~/public_html && git pull
 ```
 
 Não há build. Se uma atualização alterar `database/schema.sql`, importe-o novamente ou execute `php bin/install.php`.
 
-O MultiPHP Manager pode acrescentar linhas a `public/.htaccess`. Se o `git pull` reclamar desse arquivo, preserve a alteração local:
+O MultiPHP Manager pode acrescentar linhas ao `.htaccess` da raiz. Se o `git pull` reclamar desse arquivo, preserve a alteração local:
 
 ```bash
 git stash && git pull && git stash pop
@@ -166,6 +160,10 @@ Se a Meta falhar, os últimos dados continuam visíveis com o aviso "Dados desat
 ## Estrutura
 
 ```
+index.php         página do painel
+api.php           API usada pela interface
+install.php       instalação pelo navegador
+assets/           CSS, JavaScript, fonte e ícone
 app/Meta/         comunicação com a Meta: versão, cliente HTTP, erros, consultas
 app/Metrics/      períodos, tipos de resultado, normalização e classificação
 app/Repository/   consultas ao banco
@@ -175,7 +173,6 @@ app/Support/      configuração, criptografia, banco, logs, proteção de acess
 bin/              utilitários de linha de comando
 config/           exemplo de configuração
 database/         schema.sql
-public/           única pasta que deve ser pública
 storage/logs/     log de erros
 tests/            testes e simulador da API (nunca usados em produção)
 ```

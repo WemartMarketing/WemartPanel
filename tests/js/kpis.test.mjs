@@ -1,9 +1,9 @@
 // node --test tests/js/kpis.test.mjs   (só desenvolvimento; Node não é usado em produção)
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatRange, money, moneyInput } from '../../public/assets/js/format.js';
-import { summarize } from '../../public/assets/js/kpis.js';
-import { rangeOf } from '../../public/assets/js/period.js';
+import { formatRange, money, moneyInput } from '../../assets/js/format.js';
+import { summarize } from '../../assets/js/kpis.js';
+import { rangeOf } from '../../assets/js/period.js';
 
 const lead = { key: 'lead', label: 'Leads', per_mille: false };
 const reach = { key: 'reach', label: 'Alcance', per_mille: true };
