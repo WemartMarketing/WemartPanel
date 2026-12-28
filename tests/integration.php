@@ -3,8 +3,9 @@
 declare(strict_types=1);
 
 use Wemart\Painel\Meta\{MetaAdsService, MetaClient};
-use Wemart\Painel\Repository\{AccountRepository, CacheRepository, ClassificationRepository, SyncLogRepository};
-use Wemart\Painel\Service\{AccountService, DashboardService};
+use Wemart\Painel\Metrics\MetricCatalog;
+use Wemart\Painel\Repository\{AccountRepository, CacheRepository, ClassificationRepository, SettingsRepository, SyncLogRepository};
+use Wemart\Painel\Service\{AccountService, DashboardService, PanelService};
 use Wemart\Painel\Support\{Config, Crypto, Database, UserError};
 use Wemart\Painel\Tests\FakeGraph;
 
@@ -17,7 +18,7 @@ Config::override(['db' => [
     'user' => (string) getenv('WSP_TEST_DB_USER'), 'password' => (string) getenv('WSP_TEST_DB_PASSWORD'),
 ]]);
 $pdo = Database::connect();
-foreach (['wsp_sync_log', 'wsp_metrics_cache', 'wsp_campaign_settings', 'wsp_classification_settings', 'wsp_accounts'] as $table) {
+foreach (['wsp_settings', 'wsp_sync_log', 'wsp_metrics_cache', 'wsp_campaign_settings', 'wsp_classification_settings', 'wsp_accounts'] as $table) {
     $pdo->exec("DROP TABLE IF EXISTS {$table}");
 }
 Database::install($pdo);
@@ -29,7 +30,9 @@ $classification = new ClassificationRepository($pdo);
 $log = new SyncLogRepository($pdo);
 $meta = new MetaAdsService(new MetaClient($graph, 0));
 $service = new AccountService($accounts, $log, $meta, new Crypto(str_repeat('ab', 32)));
-$dashboard = new DashboardService($accounts, $classification, new CacheRepository($pdo), $log, $meta, $service);
+$cache = new CacheRepository($pdo);
+$panel = new PanelService(new SettingsRepository($pdo), $cache);
+$dashboard = new DashboardService($accounts, $classification, $cache, $log, $meta, $service);
 $count = static fn (string $table): int => (int) $pdo->query("SELECT COUNT(*) FROM {$table}")->fetchColumn();
 $age = static fn (int $seconds) => $pdo->exec("UPDATE wsp_metrics_cache SET fetched_at = fetched_at - INTERVAL {$seconds} SECOND");
 $campaign = static function (array $data, string $id): array {
@@ -125,6 +128,100 @@ test('limites globais e por campanha persistem, com prioridade para os individua
     same([], $classification->campaignSettings($id));
     throws(UserError::class, static fn () => $dashboard->saveCampaign(['account_id' => $id, 'campaign_id' => '123', 'custom_limits' => false]));
     $classification->saveGlobal(['blue_max' => 20.0, 'green_max' => 30.0, 'yellow_max' => 50.0]);
+});
+
+// Como em uma nova requisição: o cliente HTTP não guarda a pausa vista no teste de limite de uso.
+$meta = new MetaAdsService(new MetaClient($graph, 0));
+$dashboard = new DashboardService($accounts, $classification, $cache, $log, $meta, new AccountService($accounts, $log, $meta, new Crypto(str_repeat('ab', 32))));
+$pdo->exec("UPDATE wsp_accounts SET retry_after = NULL, status = 'connected', last_error = NULL");
+
+test('campanhas inativas entram só com gasto ou resultado no período', static function () use ($dashboard, $graph, &$id): void {
+    $inactive = static function (string $since, string $until, bool $on = true) use ($dashboard, &$id): array {
+        $data = $dashboard->load($id, 'custom', $since, $until, false, $on);
+        same(null, $data['error']);
+        same(7, count($data['campaigns']), 'ativas não mudam:');
+        return $data['inactive_campaigns'] === null ? ['não solicitado'] : array_column($data['inactive_campaigns'], null, 'name');
+    };
+    same(['não solicitado'], $inactive('2026-12-21', '2026-12-27', false));
+
+    $week = $inactive('2026-12-21', '2026-12-27');
+    $names = array_keys($week);
+    sort($names);
+    // De fora: "só com impressões" (0 e 0), a pausada sem dados e a excluída, que gastou em outra semana.
+    same(['Arquivada só com gasto', 'Encerrada pela data', 'Pausada com resultado sem gasto', 'Pausada com resultados'], $names);
+
+    $paused = $week['Pausada com resultados']; // exemplo do pedido: 5 resultados e R$ 75,00
+    same([75.0, 5.0, 15.0, 'blue', 'Pausada'], [$paused['spend'], $paused['results'], $paused['cost_per_result'], $paused['classification'], $paused['status_label']]);
+    $spent = $week['Arquivada só com gasto']; // exemplo do pedido: 0 resultados e R$ 30,00
+    same([30.0, 0.0, null, 'none', 'Arquivada'], [$spent['spend'], $spent['results'], $spent['cost_per_result'], $spent['classification'], $spent['status_label']]);
+    $free = $week['Pausada com resultado sem gasto'];
+    same([0.0, 2.0, null, 'none'], [$free['spend'], $free['results'], $free['cost_per_result'], $free['classification']]);
+    same(false, isset(((array) $free['metrics'])['cpc']));
+    same('Encerrada', $week['Encerrada pela data']['status_label']);
+
+    same(['Pausada com resultados'], array_keys($inactive('2026-12-21', '2026-12-21')));
+    same(15.0, $inactive('2026-12-21', '2026-12-21')['Pausada com resultados']['spend'], 'só o gasto do período:');
+    same(['Excluída com gasto'], array_keys($inactive('2026-12-10', '2026-12-12')));
+    same([], $inactive('2026-12-28', '2026-12-28'), 'gastou na semana passada, nada hoje:');
+
+    $graph->calls = [];
+    $inactive('2026-12-21', '2026-12-27');
+    same(0, count($graph->calls), 'cache por período:');
+});
+
+test('campanha inativa aceita limites próprios', static function () use ($dashboard, &$id): void {
+    $dashboard->saveCampaign(['account_id' => $id, 'campaign_id' => '120200000000000051', 'custom_limits' => true, 'blue_max' => '1', 'green_max' => '2', 'yellow_max' => '3']);
+    $data = $dashboard->load($id, 'custom', '2026-12-21', '2026-12-27', false, true);
+    same('red', array_column($data['inactive_campaigns'], 'classification', 'id')['120200000000000051']);
+    $dashboard->saveCampaign(['account_id' => $id, 'campaign_id' => '120200000000000051', 'custom_limits' => false]);
+});
+
+test('falha mantém inativas do cache; sem cache, informa indisponível', static function () use ($dashboard, $graph, $age, $pdo, &$id): void {
+    $age(7200);
+    $graph->failure = 'timeout';
+    $data = $dashboard->load($id, 'custom', '2026-12-21', '2026-12-27', true, true);
+    same([true, 4], [$data['stale'], count($data['inactive_campaigns'])]);
+    same(null, $dashboard->load($id, 'custom', '2026-11-20', '2026-11-22', true, true)['inactive_campaigns']);
+    $graph->failure = null;
+    $pdo->exec('UPDATE wsp_accounts SET retry_after = NULL');
+});
+
+test('valores das métricas por campanha', static function () use ($dashboard, $campaign, $first, &$id): void {
+    $data = $dashboard->load($id, 'custom', '2026-12-01', '2026-12-10', false);
+    $metrics = (array) $campaign($data, $first)['metrics'];
+    same([40.0, 15.0, 20.0, 2.4, 0.833333, 600.0, 60.0], array_map(static fn ($name) => $metrics[$name], MetricCatalog::DEFAULTS));
+    same(['Diário', 120.0, true], [$metrics['budget_type'], $metrics['video_p25'], !isset($metrics['purchase'])]);
+    $adset = $campaign($data, '120200000000000003');
+    same([45.0, 'Diário, nos conjuntos'], [((array) $adset['metrics'])['budget'], ((array) $adset['metric_notes'])['budget']]);
+    $idle = (array) $campaign($data, '120200000000000007')['metrics'];
+    same([false, false, 45.0], [isset($idle['spend']), isset($idle['cpm']), $idle['budget']], 'sem veiculação não vira zero:');
+});
+
+test('personalização: padrão, persistência, validação e instalação antiga', static function () use ($panel, $pdo, $count): void {
+    $default = ['Resultados', 'Custo por resultado', 'CPM', 'CPC', 'CTR', 'Valor gasto', 'Orçamento'];
+    same($default, array_column($panel->columns(), 'label'));
+    $pdo->exec('DROP TABLE wsp_settings'); // site atualizado sem rodar a migração
+    same($default, array_column($panel->columns(), 'label'));
+    $custom = ['spend', 'results', 'frequency', 'action:offsite_conversion.custom.555'];
+    $panel->save(['metrics' => $custom]);
+    $fresh = new PanelService(new SettingsRepository($pdo), new CacheRepository($pdo));
+    same($custom, $fresh->selected());
+    same(1, $count('wsp_settings'));
+    same(true, in_array('action:offsite_conversion.custom.555', array_column($fresh->editor()['catalog'], 'id'), true));
+    foreach ([[], ['metrics' => []], ['metrics' => 'spend'], ['metrics' => ['nao_existe']], ['metrics' => ['spend', ['x']]], ['metrics' => ["action:x' OR 1=1"]]] as $input) {
+        throws(UserError::class, static fn () => $panel->save($input));
+    }
+    same($custom, $fresh->selected());
+    $panel->save(['metrics' => MetricCatalog::DEFAULTS]);
+    same($default, array_column($fresh->columns(), 'label'));
+});
+
+test('migração preserva contas, tokens e limites', static function () use ($pdo): void {
+    $snapshot = static fn () => [$pdo->query('SELECT * FROM wsp_accounts')->fetchAll(), $pdo->query('SELECT * FROM wsp_classification_settings')->fetchAll(), $pdo->query('SELECT * FROM wsp_campaign_settings')->fetchAll()];
+    $before = $snapshot();
+    Database::runFile($pdo, WSP_ROOT . '/database/migrations/001_wsp_settings.sql');
+    Database::install($pdo);
+    same($before, $snapshot());
 });
 
 test('outra moeda não usa limites em reais', static function () use ($service, $dashboard, $campaign): void {

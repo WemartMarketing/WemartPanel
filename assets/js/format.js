@@ -13,6 +13,8 @@ export function money(value, currency = 'BRL') {
 }
 
 export const number = (value) => (value === null || value === undefined ? '–' : Number.isInteger(value) ? integer.format(value) : decimal.format(value));
+export const plain = (value) => plainMoney.format(value);
+export const percent = (value) => `${plainMoney.format(value)}%`;
 /** Valor para campos de formulário: 1.234,56 */
 export const moneyInput = (value) => plainMoney.format(value);
 export const formatDateTime = (iso) => (iso ? dateTime.format(new Date(iso)) : '–');

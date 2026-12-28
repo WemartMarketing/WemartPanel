@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatRange, money, moneyInput } from '../../assets/js/format.js';
+import { describeMetric } from '../../assets/js/metrics.js';
+import { defaultOrder, move } from '../../assets/js/ordering.js';
 import { summarize } from '../../assets/js/kpis.js';
 import { rangeOf } from '../../assets/js/period.js';
 
@@ -46,4 +48,22 @@ test('formatos brasileiros', () => {
   assert.equal(money(1234.56).replace(/\u00a0/g, ' '), 'R$ 1.234,56');
   assert.equal(moneyInput(1234.5), '1.234,50');
   assert.equal(formatRange('2026-12-01', '2026-12-10'), '01/12/2026 a 10/12/2026');
+});
+
+test('ordenação das métricas', () => {
+  assert.deepEqual(move(['a', 'b', 'c'], 'c', 0), ['c', 'a', 'b']);
+  assert.deepEqual(move(['a', 'b', 'c'], 'a', 1), ['b', 'a', 'c']);
+  assert.deepEqual(move(['a', 'b'], 'a', -1), ['a', 'b']);
+  assert.deepEqual(defaultOrder(['x', 'b', 'y', 'a'], ['a', 'b', 'c'], ['a', 'b', 'c', 'y', 'x']), ['a', 'b', 'y', 'x']);
+});
+
+test('ausência de dado é diferente de zero', () => {
+  const campaign = { metrics: { spend: 0, ctr: 1.234, cpm: 12.5 }, metric_notes: {}, metrics_known: true, has_delivery: true };
+  const text = (id, unit, change = {}) => describeMetric({ id, unit, source: 'field:x' }, { ...campaign, ...change }, 'BRL').text.replace(/\u00a0/g, ' ');
+  assert.equal(text('spend', 'money'), 'R$ 0,00');
+  assert.equal(text('cpm', 'money'), 'R$ 12,50');
+  assert.equal(text('ctr', 'percent'), '1,23%');
+  assert.equal(text('cpc', 'money'), 'N/A');
+  assert.equal(text('cpm', 'money', { metrics: {}, metrics_known: false }), '–');
+  assert.equal(text('results', 'number', { metrics: { results: 0 }, result_type: lead }), 'Sem resultados');
 });

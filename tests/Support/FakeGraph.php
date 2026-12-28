@@ -58,6 +58,17 @@ final class FakeGraph implements HttpTransport
         if ($path === 'me/permissions') {
             return self::ok(['data' => [['permission' => $token === self::TOKEN_NO_SCOPE ? 'public_profile' : 'ads_read', 'status' => 'granted']]]);
         }
+        if ($path === '' && isset($query['ids'])) {
+            $found = [];
+            foreach (self::accounts() as $account) {
+                foreach ($account['campaigns'] as $campaign) {
+                    if (in_array($campaign['id'], explode(',', $query['ids']), true)) {
+                        $found[$campaign['id']] = $campaign;
+                    }
+                }
+            }
+            return self::ok($found);
+        }
         if ($path === 'debug_token') {
             return self::ok(['data' => ['is_valid' => true, 'expires_at' => 0]]);
         }
@@ -94,11 +105,16 @@ final class FakeGraph implements HttpTransport
         }
         $range = json_decode($query['time_range'], true);
         $days = (int) round((strtotime($range['until']) - strtotime($range['since'])) / 86400) + 1;
-        $ids = json_decode($query['filtering'], true)[0]['value'];
+        $filter = json_decode($query['filtering'], true)[0];
+        $statuses = array_column($account['campaigns'], 'effective_status', 'id');
         $rows = [];
         foreach ($account['insights'] as $id => $daily) {
-            if (in_array((string) $id, $ids, true)) {
-                $rows[] = self::row((string) $id, $daily, $days, $fields);
+            $value = $filter['field'] === 'campaign.id' ? (string) $id : $statuses[$id];
+            // Janela opcional [início, fim]: a campanha só teve atividade nesses dias.
+            $window = $daily[4] ?? null;
+            $activeDays = $window === null ? $days : (int) round((strtotime(min($range['until'], $window[1])) - strtotime(max($range['since'], $window[0]))) / 86400) + 1;
+            if (in_array($value, $filter['value'], true) && $activeDays > 0) {
+                $rows[] = self::row((string) $id, $daily, $activeDays, $fields);
             }
         }
         return self::ok($this->page($rows, $query));
@@ -111,15 +127,19 @@ final class FakeGraph implements HttpTransport
         $spend *= $days;
         $row = [
             'campaign_id' => $id, 'spend' => number_format($spend, 2, '.', ''), 'impressions' => (string) ($impressions * $days),
+            'cpm' => $impressions > 0 ? (string) round($spend / ($impressions * $days) * 1000, 6) : null, 'frequency' => '1.666667',
+            'cost_per_inline_link_click' => (string) round($spend / ($days * 25), 6), 'inline_link_click_ctr' => $impressions > 0 ? (string) round(2500 / $impressions, 6) : null,
+            'video_p25_watched_actions' => [['action_type' => 'video_view', 'value' => (string) (12 * $days)]],
             'reach' => (string) (int) ($impressions * $days * 0.6), 'clicks' => (string) ($days * 40), 'inline_link_clicks' => (string) ($days * 25),
         ];
+        $row = array_intersect_key(array_filter($row, static fn ($value) => $value !== null), array_flip($fields));
         foreach ($actions as $type => $count) {
             $row['actions'][] = ['action_type' => $type, 'value' => (string) ($count * $days)];
             $row['cost_per_action_type'][] = ['action_type' => $type, 'value' => (string) round($spend / ($count * $days), 6)];
         }
         if ($indicator !== null && in_array('results', $fields, true)) {
             $name = str_replace('actions:', '', $indicator);
-            $count = $indicator === 'reach' ? (int) $row['reach'] : ($actions[$name] ?? 0) * $days;
+            $count = $indicator === 'reach' ? (int) ($impressions * $days * 0.6) : ($actions[$name] ?? 0) * $days;
             $row['results'] = [['indicator' => $indicator] + ($count > 0 ? ['values' => [['value' => (string) $count, 'attribution_windows' => ['default']]]] : [])];
             if ($count > 0) {
                 $row['cost_per_result'] = [['indicator' => $indicator, 'values' => [['value' => (string) round($spend / $count, 6), 'attribution_windows' => ['default']]]]];
@@ -144,7 +164,7 @@ final class FakeGraph implements HttpTransport
     {
         return $extra + [
             'id' => $id, 'name' => $name, 'objective' => 'OUTCOME_LEADS', 'effective_status' => 'ACTIVE',
-            'adsets' => ['data' => [$adset + ['id' => $id . '9', 'effective_status' => 'ACTIVE', 'optimization_goal' => $goal, 'promoted_object' => $promoted]]],
+            'adsets' => ['data' => [$adset + ['id' => $id . '9', 'status' => 'ACTIVE', 'effective_status' => 'ACTIVE', 'daily_budget' => '4500', 'optimization_goal' => $goal, 'promoted_object' => $promoted]]],
         ];
     }
 
@@ -156,7 +176,7 @@ final class FakeGraph implements HttpTransport
             '1000001' => [
                 'info' => ['name' => 'CA Clínica Alfa', 'currency' => 'BRL', 'timezone_name' => 'America/Sao_Paulo'],
                 'campaigns' => [
-                    self::campaign('120200000000000001', 'Leads | Avaliação odontológica | Zona Sul', 'LEAD_GENERATION'),
+                    self::campaign('120200000000000001', 'Leads | Avaliação odontológica | Zona Sul', 'LEAD_GENERATION', [], ['daily_budget' => '6000']),
                     self::campaign('120200000000000002', 'Leads | Implante | Remarketing 30 dias', 'LEAD_GENERATION'),
                     self::campaign('120200000000000003', 'WhatsApp | Clareamento', 'CONVERSATIONS'),
                     self::campaign('120200000000000004', 'Leads | Lentes de contato dental', 'OFFSITE_CONVERSIONS', ['custom_event_type' => 'LEAD']),
@@ -164,6 +184,12 @@ final class FakeGraph implements HttpTransport
                     self::campaign('120200000000000006', 'Leads | Sem resultado ainda', 'LEAD_GENERATION'),
                     self::campaign('120200000000000007', 'Leads | Sem veiculação', 'LEAD_GENERATION'),
                     self::campaign('120200000000000008', 'Pausada', 'LEAD_GENERATION', [], ['effective_status' => 'PAUSED']),
+                    // Inativas: cada uma cobre um caso da regra de inclusão.
+                    self::campaign('120200000000000051', 'Pausada com resultados', 'LEAD_GENERATION', [], ['effective_status' => 'PAUSED', 'daily_budget' => '5000', 'start_time' => '2026-11-01T08:00:00-0300']),
+                    self::campaign('120200000000000052', 'Arquivada só com gasto', 'LEAD_GENERATION', [], ['effective_status' => 'ARCHIVED', 'lifetime_budget' => '90000']),
+                    self::campaign('120200000000000053', 'Pausada com resultado sem gasto', 'LEAD_GENERATION', [], ['effective_status' => 'PAUSED']),
+                    self::campaign('120200000000000054', 'Pausada só com impressões', 'LEAD_GENERATION', [], ['effective_status' => 'PAUSED']),
+                    self::campaign('120200000000000055', 'Excluída com gasto', 'LEAD_GENERATION', [], ['effective_status' => 'DELETED']),
                     self::campaign('120200000000000009', 'Encerrada pela data', 'LEAD_GENERATION', [], ['stop_time' => '2024-01-31T23:59:59-0300']),
                     self::campaign('120200000000000010', 'Conjuntos encerrados', 'LEAD_GENERATION', [], [], ['end_time' => '2024-01-31T23:59:59-0300']),
                 ],
@@ -173,7 +199,13 @@ final class FakeGraph implements HttpTransport
                     '120200000000000003' => [90.0, 2500, [$talk => 2, 'link_click' => 25], 'actions:' . $talk],
                     '120200000000000004' => [165.4, 4100, ['lead' => 3, 'offsite_conversion.fb_pixel_lead' => 2], null],
                     '120200000000000005' => [140.0, 4000, [$talk => 2], 'actions:' . $talk],
-                    '120200000000000006' => [35.5, 900, ['link_click' => 3], 'actions:lead'],
+                    '120200000000000006' => [35.5, 900, ['link_click' => 3, 'offsite_conversion.custom.555' => 2], 'actions:lead'],
+                    '120200000000000051' => [15.0, 800, ['lead' => 1], 'actions:lead', ['2026-12-21', '2026-12-25']],
+                    '120200000000000052' => [30.0, 700, ['link_click' => 2], 'actions:lead', ['2026-12-22', '2026-12-22']],
+                    '120200000000000053' => [0.0, 0, ['lead' => 2], 'actions:lead', ['2026-12-23', '2026-12-23']],
+                    '120200000000000054' => [0.0, 40, ['link_click' => 1], 'actions:lead', ['2026-12-21', '2026-12-27']],
+                    '120200000000000055' => [12.0, 300, [], 'actions:lead', ['2026-12-10', '2026-12-12']],
+                    '120200000000000009' => [20.0, 300, ['lead' => 1], 'actions:lead', ['2026-12-24', '2026-12-24']],
                 ],
             ],
             '1000002' => [

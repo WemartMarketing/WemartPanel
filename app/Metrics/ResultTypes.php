@@ -43,6 +43,8 @@ final class ResultTypes
         'page_engagement' => ['Engajamentos com a página', ['page_engagement']],
         'post_reaction' => ['Reações', ['post_reaction']],
         'comment' => ['Comentários', ['comment']],
+        'post_share' => ['Compartilhamentos', ['post']],
+        'post_save' => ['Salvamentos', ['onsite_conversion.post_save']],
         'page_like' => ['Curtidas na página', ['like']],
         'video_view' => ['Visualizações de vídeo (3 s)', ['video_view']],
         'app_install' => ['Instalações do app', ['omni_app_install', 'mobile_app_install', 'app_install']],
@@ -73,6 +75,12 @@ final class ResultTypes
         'VISIT_INSTAGRAM_PROFILE' => 'profile_visit', 'PROFILE_VISIT' => 'profile_visit',
         'REACH' => self::REACH, 'IMPRESSIONS' => self::IMPRESSIONS,
     ];
+
+    /** @return string[] tipos lidos em "actions" */
+    public static function conversionKeys(): array
+    {
+        return array_keys(array_filter(self::TYPES, static fn (array $type): bool => $type[1] !== []));
+    }
 
     /** @return array{key:string,label:string,per_mille:bool} */
     public static function describe(string $key): array

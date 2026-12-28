@@ -3,9 +3,10 @@ import { h } from './dom.js';
 import { setAccounts } from './store.js';
 import { renderAccounts } from './views/accounts.js';
 import { renderClassification } from './views/classification.js';
+import { renderCustomize } from './views/customize.js';
 import { renderDashboard } from './views/dashboard.js';
 
-const VIEWS = { painel: renderDashboard, contas: renderAccounts, classificacao: renderClassification };
+const VIEWS = { painel: renderDashboard, contas: renderAccounts, classificacao: renderClassification, personalizar: renderCustomize };
 const content = document.getElementById('conteudo');
 let leave = null;
 let current = 0;

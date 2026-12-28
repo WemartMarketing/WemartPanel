@@ -34,8 +34,10 @@ export const api = {
   updateAccount: (data) => request('accounts.update', { body: data }),
   checkAccount: (id) => request('accounts.check', { body: { id } }),
   deleteAccount: (id) => request('accounts.delete', { body: { id } }),
-  dashboard: (id, period, refresh, signal) => request('dashboard.load', { query: { id, ...period, ...(refresh && { refresh: '1' }) }, signal }),
+  dashboard: (id, period, { refresh, inactive, signal }) => request('dashboard.load', { query: { id, ...period, ...(refresh && { refresh: '1' }), ...(inactive && { inactive: '1' }) }, signal }),
   classification: () => request('classification.get'),
   saveClassification: (limits) => request('classification.save', { body: limits }),
+  panel: () => request('panel.get'),
+  savePanel: (metrics) => request('panel.save', { body: { metrics } }),
   saveCampaign: (data) => request('campaign.save', { body: data }),
 };

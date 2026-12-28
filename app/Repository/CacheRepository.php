@@ -29,6 +29,16 @@ final class CacheRepository
         return ['data' => $data, 'fetched_at' => $row['fetched_at'], 'age' => time() - (int) strtotime($row['fetched_at'] . ' UTC')];
     }
 
+    /** @return array<int,array> conteúdo das consultas mais recentes de um tipo, opcionalmente de uma só conta */
+    public function recent(string $kind, int $limit, ?int $accountId = null): array
+    {
+        $statement = $this->pdo->prepare(
+            'SELECT payload FROM wsp_metrics_cache WHERE cache_key LIKE ?' . ($accountId === null ? '' : ' AND account_id = ?') . ' ORDER BY fetched_at DESC LIMIT ' . $limit
+        );
+        $statement->execute($accountId === null ? ["%:{$kind}:%"] : ["%:{$kind}:%", $accountId]);
+        return array_filter(array_map(static fn ($payload) => json_decode($payload, true), $statement->fetchAll(PDO::FETCH_COLUMN)), 'is_array');
+    }
+
     public function put(int $accountId, string $key, array $data): void
     {
         $this->pdo->prepare(

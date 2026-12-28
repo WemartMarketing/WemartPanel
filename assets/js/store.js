@@ -13,20 +13,25 @@ const saved = read();
 export const store = {
   accounts: [],
   accessProtected: true,
+  /** Métricas exibidas, na ordem salva no servidor */
+  columns: [],
   period: saved.period?.preset ? saved.period : { preset: 'last_7d' },
   /** null = todas as contas */
   selected: Array.isArray(saved.selected) ? saved.selected : null,
+  /** Inclui campanhas inativas com gasto ou resultado no período */
+  showInactive: saved.showInactive === true,
   /** Map: id da conta => { data, loading, failure } */
   dashboards: new Map(),
 };
 
 export function savePreferences() {
   try {
-    localStorage.setItem(KEY, JSON.stringify({ period: store.period, selected: store.selected }));
+    localStorage.setItem(KEY, JSON.stringify({ period: store.period, selected: store.selected, showInactive: store.showInactive }));
   } catch { /* navegação privada: as preferências valem só nesta visita */ }
 }
 
-export function setAccounts({ accounts, access_protected: accessProtected }) {
+export function setAccounts({ accounts, access_protected: accessProtected, columns }) {
+  store.columns = columns;
   store.accounts = accounts;
   store.accessProtected = accessProtected;
   if (store.selected) {

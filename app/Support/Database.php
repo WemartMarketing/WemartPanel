@@ -39,7 +39,13 @@ final class Database
     /** Cria as tabelas a partir de database/schema.sql. Pode ser executado mais de uma vez. */
     public static function install(PDO $pdo): void
     {
-        $sql = (string) file_get_contents(WSP_ROOT . '/database/schema.sql');
+        self::runFile($pdo, WSP_ROOT . '/database/schema.sql');
+    }
+
+    /** Executa um arquivo .sql do próprio projeto. */
+    public static function runFile(PDO $pdo, string $file): void
+    {
+        $sql = (string) file_get_contents($file);
         $sql = preg_replace('/^\s*--.*$/m', '', $sql) ?? '';
         foreach (preg_split('/;\s*(\n|$)/', $sql) ?: [] as $statement) {
             if (trim($statement) !== '') {

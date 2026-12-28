@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace Wemart\Painel\Service;
 
-use DateTimeImmutable;
-use Exception;
 use Wemart\Painel\Meta\MetaAdsService;
 use Wemart\Painel\Meta\MetaApi;
 use Wemart\Painel\Meta\MetaApiException;
+use Wemart\Painel\Metrics\CampaignStatus;
 use Wemart\Painel\Metrics\Classifier;
+use Wemart\Painel\Metrics\MetricCatalog;
 use Wemart\Painel\Metrics\MetricsNormalizer;
 use Wemart\Painel\Metrics\Period;
 use Wemart\Painel\Metrics\ResultTypes;
@@ -25,6 +25,7 @@ use Wemart\Painel\Support\UserError;
 final class DashboardService
 {
     private const LOCK_WAIT = 25;
+    private const SAME_MOMENT = 30;
 
     private AccountRepository $accounts;
     private ClassificationRepository $classification;
@@ -49,45 +50,58 @@ final class DashboardService
         $this->accountService = $accountService;
     }
 
-    /** @return array<string,mixed> */
-    public function load(int $accountId, string $preset, ?string $since, ?string $until, bool $force): array
+    /**
+     * @param bool $withInactive inclui campanhas não ativas que tiveram gasto ou resultado no período
+     * @return array<string,mixed>
+     */
+    public function load(int $accountId, string $preset, ?string $since, ?string $until, bool $force, bool $withInactive = false): array
     {
         $account = $this->accounts->find($accountId);
         $period = Period::resolve($preset, $since, $until, $account['timezone_name']);
 
-        [$campaigns, $insights] = $this->cached($accountId, $period);
+        $state = $this->cached($accountId, $period, $withInactive);
         $error = null;
         $notice = null;
 
-        if ($force && $campaigns !== null && $insights !== null && max($campaigns['age'], $insights['age']) < (int) Config::get('cache.min_refresh_interval', 60)) {
+        if ($force && !in_array(null, $state, true) && max(array_column($state, 'age')) < (int) Config::get('cache.min_refresh_interval', 60)) {
             $notice = 'Esta conta acabou de ser atualizada. Aguarde um minuto para consultar a Meta de novo.';
-        } elseif ($force || !$this->isFresh($campaigns, $insights, $period)) {
-            [$campaigns, $insights, $error] = $this->refresh($account, $period, $force);
+        } elseif ($force || !$this->isFresh($state, $period)) {
+            [$state, $error] = $this->refresh($account, $period, $force, $withInactive);
             $account = $this->accounts->find($accountId);
         }
 
-        return $this->present($account, $period, $campaigns, $insights, $error, $notice);
+        return $this->present($account, $period, $state, $error, $notice);
     }
 
-    /** @return array{0:?array,1:?array} */
-    private function cached(int $accountId, Period $period): array
+    /** @return array<string,?array> campaigns, insights e, se pedido, activity */
+    private function cached(int $accountId, Period $period, bool $withInactive): array
     {
-        return [$this->cache->get($accountId, self::campaignsKey()), $this->cache->get($accountId, self::insightsKey($period))];
+        $state = [
+            'campaigns' => $this->cache->get($accountId, self::campaignsKey()),
+            'insights' => $this->cache->get($accountId, self::periodKey('insights:active', $period)),
+        ];
+        if ($withInactive) {
+            $state['activity'] = $this->cache->get($accountId, self::periodKey('insights:inactive', $period));
+        }
+        return $state;
     }
 
     private static function campaignsKey(): string
     {
-        return MetaApi::VERSION . ':campaigns:active';
+        return MetaApi::fieldsSignature() . ':campaigns:active';
     }
 
-    private static function insightsKey(Period $period): string
+    private static function periodKey(string $kind, Period $period): string
     {
-        return MetaApi::VERSION . ':insights:active:' . $period->since . ':' . $period->until;
+        return MetaApi::fieldsSignature() . ':' . $kind . ':' . $period->since . ':' . $period->until;
     }
 
-    private function isFresh(?array $campaigns, ?array $insights, Period $period): bool
+    /** @param array<string,?array> $state */
+    private function isFresh(array $state, Period $period): bool
     {
-        return $this->campaignsFresh($campaigns) && $this->insightsFresh($insights, $period, $campaigns);
+        return $this->campaignsFresh($state['campaigns'])
+            && $this->insightsFresh($state['insights'], $period, $state['campaigns'])
+            && (!array_key_exists('activity', $state) || $this->activityFresh($state['activity'], $state['campaigns']));
     }
 
     private function campaignsFresh(?array $campaigns): bool
@@ -105,18 +119,29 @@ final class DashboardService
         return array_diff(array_column(self::running($campaigns['data']), 'id'), $insights['data']['campaign_ids']) === [];
     }
 
-    /** @return array{0:?array,1:?array,2:?array} campanhas, insights, erro */
-    private function refresh(array $account, Period $period, bool $force): array
+    /** Guarda também o status atual, então vale o prazo curto mesmo em períodos encerrados. */
+    private function activityFresh(?array $activity, array $campaigns): bool
+    {
+        if ($activity === null || $activity['age'] >= (int) Config::get('cache.current_ttl', 600)) {
+            return false;
+        }
+        // Se alguma campanha mudou entre ativa e inativa depois da consulta, ela precisa ser refeita.
+        $active = array_column(self::running($campaigns['data']), 'id');
+        return array_diff($activity['data']['active_ids'], $active) === []
+            && array_diff(array_column(self::running($activity['data']['campaigns']), 'id'), $active) === [];
+    }
+
+    /** @return array{0:array<string,?array>,1:?array} dados e erro */
+    private function refresh(array $account, Period $period, bool $force, bool $withInactive): array
     {
         $id = (int) $account['id'];
         $waiting = $account['retry_after'] !== null && strtotime($account['retry_after'] . ' UTC') > time();
         // Uma atualização manual pode ignorar a pausa curta após erros, mas nunca o limite imposto pela Meta.
         if ($waiting && ($account['status'] === 'rate_limited' || !$force)) {
-            [$campaigns, $insights] = $this->cached($id, $period);
             // Sem last_error, a conta está saudável e em pausa preventiva por uso alto da API.
             $message = $account['last_error'] ?? 'O uso da API da Meta está perto do limite. O painel volta a consultar em alguns minutos.';
             $category = $account['status'] === 'connected' ? 'rate_limited' : $account['status'];
-            return [$campaigns, $insights, ['status' => $category, 'message' => $message]];
+            return [$this->cached($id, $period, $withInactive), ['status' => $category, 'message' => $message]];
         }
 
         if (function_exists('set_time_limit')) {
@@ -124,47 +149,64 @@ final class DashboardService
         }
         $started = time();
         if (!$this->cache->lock($id, self::LOCK_WAIT)) {
-            [$campaigns, $insights] = $this->cached($id, $period);
-            return [$campaigns, $insights, ['status' => 'error', 'message' => 'Outra atualização desta conta ainda está em andamento.']];
+            return [$this->cached($id, $period, $withInactive), ['status' => 'error', 'message' => 'Outra atualização desta conta ainda está em andamento.']];
         }
         try {
-            [$campaigns, $insights] = $this->cached($id, $period);
-            $updatedMeanwhile = static fn (?array $entry): bool => $entry !== null && strtotime($entry['fetched_at'] . ' UTC') >= $started;
-            if ($this->isFresh($campaigns, $insights, $period) && (!$force || ($updatedMeanwhile($campaigns) && $updatedMeanwhile($insights)))) {
-                return [$campaigns, $insights, null];
+            $state = $this->cached($id, $period, $withInactive);
+            $updatedMeanwhile = !in_array(null, $state, true) && min(array_map(static fn (array $entry) => strtotime($entry['fetched_at'] . ' UTC'), $state)) >= $started;
+            if ($this->isFresh($state, $period) && (!$force || $updatedMeanwhile)) {
+                return [$state, null];
             }
-            return $this->fetch($account, $period, $force, $campaigns, $insights);
+            return $this->fetch($account, $period, $force, $state);
         } finally {
             $this->cache->unlock($id);
         }
     }
 
-    private function fetch(array $account, Period $period, bool $force, ?array $campaigns, ?array $insights): array
+    /** @param array<string,?array> $state */
+    private function fetch(array $account, Period $period, bool $force, array $state): array
     {
         $id = (int) $account['id'];
+        $metaId = $account['meta_account_id'];
+        $save = function (string $key, array $data) use ($id): ?array {
+            $this->cache->put($id, $key, $data);
+            return $this->cache->get($id, $key);
+        };
         try {
             $token = $this->accountService->tokenOf($account);
-            if ($force || !$this->campaignsFresh($campaigns)) {
-                $this->cache->put($id, self::campaignsKey(), $this->meta->campaigns($account['meta_account_id'], $token));
-                $campaigns = $this->cache->get($id, self::campaignsKey());
+            $needsActivity = array_key_exists('activity', $state)
+                && ($force || $state['campaigns'] === null || !$this->activityFresh($state['activity'], $state['campaigns']));
+
+            // Para separar ativas de inativas, a lista de ativas precisa ser do mesmo momento.
+            if ($force || !$this->campaignsFresh($state['campaigns']) || ($needsActivity && $state['campaigns']['age'] > self::SAME_MOMENT)) {
+                $state['campaigns'] = $save(self::campaignsKey(), $this->meta->campaigns($metaId, $token));
             }
-            if ($force || !$this->insightsFresh($insights, $period, $campaigns)) {
-                $ids = array_column(self::running($campaigns['data']), 'id');
-                $rows = $ids === [] ? [] : $this->meta->insights($account['meta_account_id'], $token, $ids, $period->since, $period->until);
-                $this->cache->put($id, self::insightsKey($period), ['campaign_ids' => $ids, 'rows' => $rows]);
-                $insights = $this->cache->get($id, self::insightsKey($period));
+            $activeIds = array_column(self::running($state['campaigns']['data']), 'id');
+
+            if ($force || !$this->insightsFresh($state['insights'], $period, $state['campaigns'])) {
+                $rows = $activeIds === [] ? [] : $this->meta->insights($metaId, $token, $activeIds, $period->since, $period->until);
+                $state['insights'] = $save(self::periodKey('insights:active', $period), ['campaign_ids' => $activeIds, 'rows' => $rows]);
+            }
+            if ($needsActivity) {
+                $rows = array_diff_key($this->meta->activity($metaId, $token, $period->since, $period->until), array_flip($activeIds));
+                $ids = array_map('strval', array_keys($rows));
+                $state['activity'] = $save(self::periodKey('insights:inactive', $period), [
+                    'active_ids' => $activeIds,
+                    'campaigns' => $ids === [] ? [] : $this->meta->campaignsByIds($ids, $token),
+                    'rows' => $rows,
+                ]);
             }
             $this->accounts->markSynced($id, $this->meta->suggestedPause());
             $this->log->add($id, 'sync', 'info', sprintf('Dados de %s a %s atualizados.', date('d/m/Y', (int) strtotime($period->since)), date('d/m/Y', (int) strtotime($period->until))));
             $this->pruneSometimes();
-            return [$campaigns, $insights, null];
+            return [$state, null];
         } catch (MetaApiException $e) {
             // Consulta recusada ou grande demais é problema do período, não da conexão da conta.
             if (!in_array($e->category, ['invalid', 'too_much_data'], true)) {
                 $this->accounts->markFailed($id, $e->accountStatus(), $e->getMessage(), max(30, $e->retryAfter));
             }
             $this->log->add($id, 'sync', 'error', $e->getMessage() . ' ' . $e->detail, $e->metaCode);
-            return [$campaigns, $insights, ['status' => $e->accountStatus(), 'message' => $e->getMessage()]];
+            return [$state, ['status' => $e->accountStatus(), 'message' => $e->getMessage()]];
         }
     }
 
@@ -177,82 +219,86 @@ final class DashboardService
     }
 
     /**
-     * A Meta mantém effective_status=ACTIVE mesmo após a data de término.
-     * Campanhas já encerradas pelo calendário não contam como ativas.
-     *
      * @param array<int,array<string,mixed>> $campaigns
      * @return array<int,array<string,mixed>>
      */
     public static function running(array $campaigns, ?int $now = null): array
     {
-        $now = $now ?? time();
-        $ended = static function (mixed $date) use ($now): bool {
-            if (!is_string($date) || $date === '') {
-                return false;
-            }
-            try {
-                $timestamp = (new DateTimeImmutable($date))->getTimestamp();
-            } catch (Exception $e) {
-                return false;
-            }
-            return $timestamp > 0 && $timestamp <= $now; // 0 = sem data de término
-        };
-        return array_values(array_filter($campaigns, static function (array $campaign) use ($ended): bool {
-            if (($campaign['effective_status'] ?? '') !== 'ACTIVE' || $ended($campaign['stop_time'] ?? null)) {
-                return false;
-            }
-            $adsets = (array) ($campaign['adsets'] ?? []);
-            foreach ($adsets as $adset) {
-                if (!$ended($adset['end_time'] ?? null)) {
-                    return true;
-                }
-            }
-            return $adsets === [];
-        }));
+        return array_values(array_filter($campaigns, static fn (array $campaign): bool => CampaignStatus::isRunning($campaign, $now)));
     }
 
-    private function present(array $account, Period $period, ?array $campaigns, ?array $insights, ?array $error, ?string $notice): array
+    /** @param array<string,?array> $state */
+    private function present(array $account, Period $period, array $state, ?array $error, ?string $notice): array
     {
+        ['campaigns' => $campaigns, 'insights' => $insights] = $state;
+        $activity = $state['activity'] ?? null;
         $global = $this->classification->globalLimits();
         $settings = $this->classification->campaignSettings((int) $account['id']);
-        $rows = [];
-        foreach ($campaigns === null ? [] : self::running($campaigns['data']) as $campaign) {
-            $rows[] = $this->presentCampaign($campaign, $insights, $settings[$campaign['id']] ?? null, $global, $account['currency'] === 'BRL');
-        }
-        usort($rows, static fn ($a, $b) => [$b['spend'] ?? -1, $a['name']] <=> [$a['spend'] ?? -1, $b['name']]);
+        $describe = fn (array $campaign, ?array $row, bool $known): array
+            => $this->presentCampaign($campaign, $row, $known, $settings[$campaign['id']] ?? null, $global, $account['currency']);
 
+        $active = [];
+        foreach ($campaigns === null ? [] : self::running($campaigns['data']) as $campaign) {
+            $known = $insights !== null && in_array($campaign['id'], $insights['data']['campaign_ids'], true);
+            $active[] = $describe($campaign, $insights['data']['rows'][$campaign['id']] ?? null, $known);
+        }
+
+        $inactive = [];
+        $activeIds = array_column($active, 'id');
+        foreach ($activity['data']['campaigns'] ?? [] as $campaign) {
+            if (CampaignStatus::isRunning($campaign) || in_array((string) $campaign['id'], $activeIds, true)) {
+                continue;
+            }
+            $item = $describe($campaign, $activity['data']['rows'][$campaign['id']] ?? null, true);
+            // Regra de inclusão: gasto no período > 0 OU resultados relevantes no período > 0.
+            if (($item['spend'] ?? 0) > 0 || ($item['results'] ?? 0) > 0) {
+                $inactive[] = $item;
+            }
+        }
+
+        $times = array_column(array_filter($state), 'fetched_at');
         return [
             'account' => AccountService::present($account),
             'period' => ['since' => $period->since, 'until' => $period->until],
             'has_campaign_data' => $campaigns !== null,
             'has_metrics' => $insights !== null,
-            'campaigns' => $rows,
-            'updated_at' => $insights === null ? null : Database::iso(min($campaigns['fetched_at'] ?? $insights['fetched_at'], $insights['fetched_at'])),
+            'campaigns' => self::sorted($active),
+            // null = não solicitado ou indisponível; [] = nenhuma campanha atende à regra.
+            'inactive_campaigns' => $activity === null ? null : self::sorted($inactive),
+            'updated_at' => $insights === null ? null : Database::iso(min($times)),
             'stale' => $error !== null && $campaigns !== null && $insights !== null,
             'error' => $error,
             'notice' => $notice,
         ];
     }
 
-    private function presentCampaign(array $campaign, ?array $insights, ?array $settings, array $global, bool $isBrl): array
+    private static function sorted(array $campaigns): array
     {
-        $known = $insights !== null && in_array($campaign['id'], $insights['data']['campaign_ids'], true);
-        $metrics = MetricsNormalizer::normalize($campaign, $insights['data']['rows'][$campaign['id']] ?? null, $settings['result_type'] ?? null);
+        usort($campaigns, static fn ($a, $b) => [$b['spend'] ?? -1, $a['name']] <=> [$a['spend'] ?? -1, $b['name']]);
+        return $campaigns;
+    }
+
+    private function presentCampaign(array $campaign, ?array $row, bool $known, ?array $settings, array $global, string $currency): array
+    {
+        $metrics = MetricsNormalizer::normalize($campaign, $row, $settings['result_type'] ?? null);
         $custom = $settings['limits'] ?? null;
         // Os limites globais estão em reais; em outra moeda só valem limites próprios da campanha.
-        $comparable = $isBrl || $custom !== null;
-        $active = array_filter($campaign['adsets'] ?? [], static fn ($adset) => ($adset['effective_status'] ?? '') === 'ACTIVE');
+        $comparable = $currency === 'BRL' || $custom !== null;
+        [$status, $statusLabel] = CampaignStatus::describe($campaign);
 
         return [
             'id' => (string) $campaign['id'],
             'name' => (string) ($campaign['name'] ?? 'Campanha sem nome'),
-            'status' => $active === [] ? 'active_no_adsets' : 'active',
+            'status' => $status,
+            'status_label' => $statusLabel,
             'metrics_known' => $known,
             'classification' => Classifier::classify($comparable ? $metrics['cost_per_result'] : null, $custom ?? $global),
             'currency_not_comparable' => !$comparable,
             'limits' => $custom ?? $global,
             'custom_limits' => $custom !== null,
             'custom_result_type' => $settings['result_type'] ?? null,
+            'metrics' => (object) MetricCatalog::values($campaign, $row, $metrics, $statusLabel, $currency),
+            'metric_notes' => (object) MetricCatalog::notes($campaign, $metrics),
         ] + $metrics;
     }
 
@@ -297,9 +343,11 @@ final class DashboardService
         $account = $this->accounts->find((int) ($input['account_id'] ?? 0));
         $campaignId = is_string($input['campaign_id'] ?? null) ? $input['campaign_id'] : '';
         $known = $this->classification->campaignSettings((int) $account['id'])[$campaignId]['campaign_name'] ?? null;
-        foreach ($this->cache->get((int) $account['id'], self::campaignsKey())['data'] ?? [] as $campaign) {
-            if ((string) $campaign['id'] === $campaignId) {
-                $known = (string) ($campaign['name'] ?? '');
+        $cached = $this->cache->get((int) $account['id'], self::campaignsKey())['data'] ?? [];
+        $known = self::nameIn($cached, $campaignId) ?? $known;
+        if ($known === null) {
+            foreach ($this->cache->recent('insights:inactive', 50, (int) $account['id']) as $activity) {
+                $known = $known ?? self::nameIn($activity['campaigns'], $campaignId);
             }
         }
         if ($known === null) {
@@ -312,5 +360,15 @@ final class DashboardService
         }
         $limits = !empty($input['custom_limits']) ? Classifier::validate($input) : null;
         $this->classification->saveCampaign((int) $account['id'], $campaignId, $known, $limits, $type);
+    }
+
+    private static function nameIn(array $campaigns, string $id): ?string
+    {
+        foreach ($campaigns as $campaign) {
+            if ((string) $campaign['id'] === $id) {
+                return (string) ($campaign['name'] ?? '');
+            }
+        }
+        return null;
     }
 }

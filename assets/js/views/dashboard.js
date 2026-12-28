@@ -2,6 +2,7 @@ import { api } from '../api.js';
 import { h, icon, toast } from '../dom.js';
 import { formatRange, formatShortDateTime, money, number, plural } from '../format.js';
 import { LEVELS, levelLabel, summarize } from '../kpis.js';
+import { describeMetric, isNumeric, metricHelp, metricValue } from '../metrics.js';
 import { PRESETS, periodLabel, rangeOf, todayInPanel } from '../period.js';
 import { savePreferences, selectedAccounts, store } from '../store.js';
 import { openAccountForm, statusTag } from './accounts.js';
@@ -28,12 +29,18 @@ export async function renderDashboard(content) {
   const levels = h('div', { class: 'levels', role: 'group', 'aria-label': 'Filtrar por desempenho' });
   const search = h('input', { type: 'search', id: 'busca', placeholder: 'Buscar campanha', 'aria-label': 'Buscar campanha', value: filters.search, oninput: (event) => { filters.search = event.target.value; drawSections(); } });
   const sections = h('div', { class: 'sections' });
-  content.replaceChildren(h('h1', { class: 'sr-only' }, 'Painel de campanhas'), toolbar, kpis,
+  const inactiveToggle = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(store.showInactive), onclick: toggleInactive },
+    h('span', { class: 'switch-track', 'aria-hidden': 'true' }), 'Mostrar campanhas inativas com atividade');
+  const viewbar = h('div', { class: 'viewbar' }, inactiveToggle, h('a', { class: 'button button-small', href: '#personalizar' }, icon('columns'), 'Personalizar painel'));
+  content.replaceChildren(h('h1', { class: 'sr-only' }, 'Painel de campanhas'), toolbar, kpis, viewbar,
     h('div', { class: 'filterbar' }, levels, h('div', { class: 'search' }, icon('search'), search)), sections);
 
   const entry = (id) => store.dashboards.get(id) ?? { data: null, loading: false, failure: null };
   const setEntry = (id, change) => store.dashboards.set(id, { ...entry(id), ...change });
   const loadedData = () => selectedAccounts().map(({ id }) => entry(id).data).filter(Boolean);
+
+  const inactiveOf = (data) => (store.showInactive ? data?.inactive_campaigns ?? [] : []);
+  const shownCampaigns = (data) => [...data.campaigns, ...inactiveOf(data)];
 
   // ---------- Carregamento ----------
 
@@ -41,7 +48,7 @@ export async function renderDashboard(content) {
     setEntry(id, { loading: true, failure: null });
     draw();
     try {
-      const data = await api.dashboard(id, store.period, refresh, signal);
+      const data = await api.dashboard(id, store.period, { refresh, inactive: store.showInactive, signal });
       if (signal.aborted) return;
       setEntry(id, { data, loading: false });
       const index = store.accounts.findIndex((account) => account.id === id);
@@ -70,6 +77,20 @@ export async function renderDashboard(content) {
     controller = new AbortController();
     store.dashboards.clear(); // nunca mostrar números de outro período enquanto carrega
     savePreferences();
+    load();
+  }
+
+  /** O servidor decide quais inativas tiveram atividade no período; aqui só se pede ou não por elas. */
+  function toggleInactive() {
+    store.showInactive = !store.showInactive;
+    inactiveToggle.setAttribute('aria-checked', String(store.showInactive));
+    savePreferences();
+    controller.abort();
+    controller = new AbortController();
+    for (const { id } of store.accounts) {
+      const { data } = entry(id);
+      if (data) setEntry(id, { loading: false, data: { ...data, inactive_campaigns: null } });
+    }
     load();
   }
 
@@ -164,7 +185,7 @@ export async function renderDashboard(content) {
     const data = loadedData();
     const waiting = data.length < accounts.length && accounts.some(({ id }) => entry(id).loading);
     const missing = accounts.filter(({ id }) => !entry(id).loading && !entry(id).data?.has_metrics).length;
-    const summary = summarize(data.filter((item) => item.has_metrics));
+    const summary = summarize(data.filter((item) => item.has_metrics).map((item) => ({ ...item, inactive_campaigns: inactiveOf(item) })));
     const active = data.filter((item) => item.has_campaign_data).reduce((total, item) => total + item.campaigns.length, 0);
     const group = summary.groups.find(({ id }) => id === filters.group) ?? summary.groups[0];
     const connected = accounts.filter(({ status }) => status === 'connected').length;
@@ -185,7 +206,7 @@ export async function renderDashboard(content) {
 
     kpis.replaceChildren(...[
       card('Investimento total', noMetrics ? '–' : money(main?.total ?? 0, main?.currency ?? 'BRL'),
-        others.length > 0 ? `Mais ${others.map((item) => money(item.total, item.currency)).join(' e ')}` : 'Campanhas ativas no período'),
+        others.length > 0 ? `Mais ${others.map((item) => money(item.total, item.currency)).join(' e ')}` : store.showInactive ? 'Ativas e inativas com atividade' : 'Campanhas ativas no período'),
       card('Total de resultados', hasGroups ? number(group.results) : noMetrics ? '–' : 'Sem resultados', typePicker),
       card(group?.per_mille ? 'Custo médio por mil' : 'Custo médio por resultado', group?.cost != null ? money(group.cost, group.currency) : 'N/A',
         group ? `${money(group.spend, group.currency)} em ${plural(group.campaigns, 'campanha', 'campanhas')}` : 'Sem resultados no período'),
@@ -197,7 +218,7 @@ export async function renderDashboard(content) {
   }
 
   function drawLevels() {
-    const campaigns = loadedData().flatMap((data) => data.campaigns);
+    const campaigns = loadedData().flatMap(shownCampaigns);
     const button = (level, label, count) => h('button', {
       type: 'button', 'aria-pressed': String(filters.level === level), onclick: () => { filters.level = level; drawLevels(); drawSections(); },
     }, level && h('span', { class: `dot dot-${level}`, 'aria-hidden': 'true' }), label, h('span', { class: 'count' }, number(count)));
@@ -207,7 +228,7 @@ export async function renderDashboard(content) {
 
   // ---------- Contas e campanhas ----------
 
-  const sortValue = { name: (item) => item.name.toLocaleLowerCase('pt-BR'), spend: (item) => item.spend, results: (item) => item.results, cost_per_result: (item) => item.cost_per_result };
+  const sortValue = (item, by) => (by === 'name' ? item.name : metricValue(item, by));
 
   function visibleCampaigns(campaigns) {
     const term = filters.search.trim().toLocaleLowerCase('pt-BR');
@@ -215,45 +236,50 @@ export async function renderDashboard(content) {
     return campaigns
       .filter((item) => (filters.level === null || item.classification === filters.level) && item.name.toLocaleLowerCase('pt-BR').includes(term))
       .sort((a, b) => {
-        const [x, y] = [sortValue[by](a), sortValue[by](b)];
+        const [x, y] = [sortValue(a, by), sortValue(b, by)];
         if (x === null || y === null) return (x === null) - (y === null); // sem dados sempre no fim
         return (typeof x === 'string' ? x.localeCompare(y, 'pt-BR') : x - y) * (desc ? -1 : 1);
       });
   }
 
-  function header(key, label, numeric) {
+  function header(key, label, metric) {
     const sorted = filters.sort.by === key;
-    return h('th', { scope: 'col', class: numeric ? 'num' : '', 'aria-sort': sorted ? (filters.sort.desc ? 'descending' : 'ascending') : 'none' },
-      h('button', { type: 'button', class: 'sort', onclick: () => { filters.sort = { by: key, desc: sorted ? !filters.sort.desc : key !== 'name' }; drawSections(); } }, label));
+    return h('th', { scope: 'col', class: metric && isNumeric(metric) ? 'num' : '', title: metric && metricHelp(metric), 'aria-sort': sorted ? (filters.sort.desc ? 'descending' : 'ascending') : 'none' },
+      h('button', { type: 'button', class: 'sort', onclick: () => { filters.sort = { by: key, desc: sorted ? !filters.sort.desc : Boolean(metric && isNumeric(metric)) }; drawSections(); } }, label));
   }
 
-  function resultCells(item, currency) {
-    const cell = (label, value, note) => h('td', { class: 'num', 'data-label': label }, h('span', { class: /^(Sem|N)/.test(value) ? 'muted' : '' }, value), note && h('span', { class: 'sub' }, note));
-    if (!item.metrics_known) return [cell('Investimento', '–'), cell('Resultados', '–'), cell('Custo por resultado', '–')];
-    if (!item.has_delivery) return [cell('Investimento', 'Sem veiculação'), cell('Resultados', 'Sem resultados'), cell('Custo por resultado', 'N/A')];
-    return [
-      cell('Investimento', money(item.spend, currency)),
-      cell('Resultados', item.results === null ? 'N/A' : item.results > 0 ? number(item.results) : 'Sem resultados'),
-      cell('Custo por resultado', item.cost_per_result === null ? 'N/A' : money(item.cost_per_result, currency), item.cost_per_result !== null && item.result_type.per_mille && 'por mil'),
-    ];
+  function metricCell(metric, item, currency) {
+    const { text, muted, note } = describeMetric(metric, item, currency);
+    return h('td', { class: isNumeric(metric) ? 'num' : '', 'data-label': metric.label }, h('span', { class: muted ? 'muted' : '' }, text), note && h('span', { class: 'sub' }, note));
   }
 
   function campaignRow(item, data) {
     const { account } = data;
     const reason = item.currency_not_comparable ? `Defina limites em ${account.currency} para classificar esta campanha` : levelLabel(item.classification);
-    const type = item.result_type?.label ?? (item.result_ambiguous ? 'Vários tipos' : 'Não identificado');
+    const running = item.status === 'active' || item.status === 'active_no_adsets';
     return h('tr', {},
       h('td', { class: 'cell-main' }, h('div', { class: 'campaign' },
         h('span', { class: `dot dot-${item.classification}`, role: 'img', 'aria-label': reason, title: reason }),
-        h('span', {}, item.name, item.custom_limits && h('span', { class: 'sub' }, 'Limites personalizados'), item.currency_not_comparable && h('span', { class: 'sub' }, `Defina limites em ${account.currency} para classificar`)))),
-      h('td', { 'data-label': 'Status' }, h('span', { class: 'status status-ok' }, 'Ativa'), item.status === 'active_no_adsets' && h('span', { class: 'sub' }, 'Sem conjunto ativo')),
-      h('td', { 'data-label': 'Tipo de resultado' }, type, !item.result_type && h('span', { class: 'sub' }, 'Escolha em Configurar')),
-      resultCells(item, account.currency),
-      h('td', { class: 'num-text nowrap', 'data-label': 'Atualização' }, formatShortDateTime(data.updated_at)),
+        h('div', {}, item.name, h('p', { class: 'campaign-meta' },
+          h('span', { class: `status ${running ? 'status-ok' : 'status-off'}` }, item.status_label),
+          item.status === 'active_no_adsets' && h('span', {}, 'Sem conjunto ativo'),
+          item.custom_limits && h('span', {}, 'Limites personalizados'),
+          item.currency_not_comparable && h('span', {}, `Defina limites em ${account.currency} para classificar`))))),
+      store.columns.map((metric) => metricCell(metric, item, account.currency)),
       h('td', { class: 'cell-actions' }, h('button', {
         type: 'button', class: 'icon-button', 'aria-label': `Configurar ${item.name}`, title: 'Configurar limites e tipo de resultado',
         onclick: () => openCampaignDialog({ accountId: account.id, currency: account.currency, campaign: item, onSaved: () => load({ ids: [account.id] }) }),
       }, icon('sliders'), h('span', { class: 'only-mobile' }, 'Configurar'))));
+  }
+
+  function campaignTable(campaigns, data, label) {
+    const visible = visibleCampaigns(campaigns);
+    if (visible.length === 0) return h('p', { class: 'section-empty' }, 'Nenhuma campanha corresponde aos filtros.');
+    const table = h('table', { class: 'table table-campaigns' },
+      h('thead', {}, h('tr', {}, header('name', 'Campanha'), store.columns.map((metric) => header(metric.id, metric.label, metric)), h('th', { scope: 'col', class: 'col-actions' }, h('span', { class: 'sr-only' }, 'Ações')))),
+      h('tbody', {}, visible.map((item) => campaignRow(item, data))));
+    table.style.setProperty('--columns', String(store.columns.length));
+    return h('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': `${label} de ${data.account.name}` }, table);
   }
 
   function sectionBody({ data, loading, failure }) {
@@ -270,15 +296,19 @@ export async function renderDashboard(content) {
         fixable && h('button', { type: 'button', class: 'button button-small', onclick: () => openAccountForm(data.account, () => load({ ids: [data.account.id], refresh: true })) }, 'Substituir token')));
     }
     if (!data.has_campaign_data) return parts;
-    if (data.campaigns.length === 0) return [...parts, h('p', { class: 'section-empty' }, 'Nenhuma campanha ativa nesta conta agora.')];
-    const visible = visibleCampaigns(data.campaigns);
-    if (visible.length === 0) return [...parts, h('p', { class: 'section-empty' }, 'Nenhuma campanha desta conta corresponde aos filtros.')];
-    if (data.has_metrics && data.campaigns.every((item) => !item.has_delivery)) parts.push(h('p', { class: 'section-empty' }, 'As campanhas ativas não tiveram veiculação neste período.'));
-    return [...parts, h('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': `Campanhas de ${data.account.name}` }, h('table', { class: 'table table-campaigns' },
-      h('thead', {}, h('tr', {}, header('name', 'Campanha'), h('th', { scope: 'col' }, 'Status'), h('th', { scope: 'col' }, 'Tipo de resultado'),
-        header('spend', 'Investimento', true), header('results', 'Resultados', true), header('cost_per_result', 'Custo por resultado', true),
-        h('th', { scope: 'col' }, 'Atualização'), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Ações')))),
-      h('tbody', {}, visible.map((item) => campaignRow(item, data)))))];
+    if (store.showInactive) parts.push(h('h3', { class: 'group-title' }, 'Campanhas ativas'));
+    if (data.campaigns.length === 0) parts.push(h('p', { class: 'section-empty' }, 'Nenhuma campanha ativa nesta conta agora.'));
+    else {
+      if (data.has_metrics && data.campaigns.every((item) => !item.has_delivery)) parts.push(h('p', { class: 'section-empty' }, 'As campanhas ativas não tiveram veiculação neste período.'));
+      parts.push(campaignTable(data.campaigns, data, 'Campanhas ativas'));
+    }
+    if (store.showInactive) {
+      const inactive = data.inactive_campaigns;
+      if (inactive?.length > 0) parts.push(h('h3', { class: 'group-title' }, 'Campanhas inativas com atividade no período'), campaignTable(inactive, data, 'Campanhas inativas com atividade'));
+      else if (inactive) parts.push(h('p', { class: 'section-empty' }, 'Nenhuma campanha inativa teve investimento ou resultados no período selecionado.'));
+      else parts.push(h('p', { class: 'section-empty' }, loading ? 'Buscando campanhas inativas…' : 'Não foi possível consultar as campanhas inativas deste período.'));
+    }
+    return parts;
   }
 
   function drawSections() {
@@ -287,14 +317,14 @@ export async function renderDashboard(content) {
       const state = entry(account.id);
       const range = state.data?.period;
       const otherDates = range && (range.since !== panelRange.since || range.until !== panelRange.until);
-      const spend = state.data?.has_metrics ? state.data.campaigns.reduce((total, item) => total + (item.spend ?? 0), 0) : null;
+      const spend = state.data?.has_metrics ? shownCampaigns(state.data).reduce((total, item) => total + (item.spend ?? 0), 0) : null;
       return h('section', { class: `panel panel-flush account ${state.loading ? 'is-loading' : ''}`, 'aria-busy': String(state.loading) },
         h('header', { class: 'account-head' },
           h('div', {}, h('h2', {}, account.name),
-            h('p', { class: 'account-meta' }, h('span', {}, account.meta_id), account.status !== 'connected' && statusTag(account.status),
+            h('p', { class: 'account-meta' }, h('span', {}, account.meta_id), state.data?.updated_at && h('span', {}, `Atualizada em ${formatShortDateTime(state.data.updated_at)}`), account.status !== 'connected' && statusTag(account.status),
               otherDates && h('span', {}, `Datas no fuso da conta: ${formatRange(range.since, range.until)}`))),
           h('div', { class: 'account-side' },
-            spend !== null && h('p', { class: 'account-spend' }, h('strong', {}, money(spend, account.currency)), h('span', {}, plural(state.data.campaigns.length, 'campanha ativa', 'campanhas ativas'))),
+            spend !== null && h('p', { class: 'account-spend' }, h('strong', {}, money(spend, account.currency)), h('span', {}, plural(state.data.campaigns.length, 'campanha ativa', 'campanhas ativas'), inactiveOf(state.data).length > 0 && ` e ${plural(inactiveOf(state.data).length, 'inativa', 'inativas')}`)),
             h('button', { type: 'button', class: 'icon-button', disabled: state.loading, 'aria-label': `Atualizar ${account.name}`, title: 'Atualizar esta conta', onclick: () => load({ ids: [account.id], refresh: true }) }, icon('refresh')))),
         sectionBody(state));
     }));

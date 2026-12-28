@@ -20,6 +20,7 @@ php.ini
 /database/*
 !/database/schema.sql
 !/database/.htaccess
+!/database/migrations/
 
 # Ambiente de desenvolvimento
 /vendor/

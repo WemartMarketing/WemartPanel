@@ -116,7 +116,7 @@ Ao cadastrar, o painel verifica o token, a permissão, o acesso à conta e uma l
 
 ### Versão da API
 
-A versão (`v27.0`), os endpoints e os campos ficam em `app/Meta/MetaApi.php`. A Meta desativa versões antigas periodicamente. Consulte o [changelog](https://developers.facebook.com/docs/marketing-api/marketing-api-changelog) e atualize a constante `VERSION`; o cache antigo é ignorado automaticamente.
+A versão (`v27.0`), os endpoints e os campos de campanha ficam em `app/Meta/MetaApi.php`; os campos de métricas vêm de `app/Metrics/MetricCatalog.php`. A Meta desativa versões antigas periodicamente. Consulte o [changelog](https://developers.facebook.com/docs/marketing-api/marketing-api-changelog) e atualize a constante `VERSION`; o cache antigo é ignorado automaticamente.
 
 ## Atualizar o site
 
@@ -134,19 +134,53 @@ git stash && git pull && git stash pop
 
 A hospedagem não publica sozinha: é preciso executar o `git pull` ou usar **Update from Remote** no cPanel.
 
+### Atualizar para a versão com "Personalizar painel"
+
+Esta versão cria uma tabela, `wsp_settings`. Contas, tokens, limites e demais dados não são alterados. Depois do `git pull`, use **uma** das formas:
+
+- **Terminal**: `php ~/public_html/bin/install.php`
+- **phpMyAdmin**: importe `database/migrations/001_wsp_settings.sql`.
+
+O painel funciona com a seleção padrão mesmo antes disso e tenta criar a tabela sozinho na primeira vez que a personalização é salva.
+
+## Personalizar painel
+
+No painel, clique em **Personalizar painel**, acima da lista de campanhas.
+
+- Marque ou desmarque as métricas em **Métricas disponíveis**.
+- Em **Em exibição**, arraste pela alça ou use as setas para mudar a ordem.
+- **Restaurar ordem padrão** reordena o que está selecionado; **Restaurar seleção padrão** volta às sete métricas iniciais, na ordem inicial.
+- A prévia muda na hora. Nada vale para o painel até clicar em **Salvar**.
+
+A escolha fica no banco e vale para todas as contas e todas as pessoas que usam o painel.
+
+Todas as métricas saem de `app/Metrics/MetricCatalog.php`. Para acrescentar uma, inclua uma linha em `DEFINITIONS`: a consulta à Meta, a tela e a tabela se ajustam sozinhas. A consulta traz sempre todos os campos do catálogo de uma vez, então mudar a seleção não gera novas chamadas à API.
+
+## Campanhas inativas com atividade
+
+O botão **Mostrar campanhas inativas com atividade** acrescenta, em um grupo separado, as campanhas que não estão ativas agora e que tiveram **gasto maior que zero ou resultados maiores que zero no período selecionado**. A regra é aplicada no servidor (`DashboardService::present()`). Vale o status da campanha, não o de conjuntos ou anúncios.
+
+- "Encerrada" é a campanha que a Meta ainda marca como ativa, mas cuja data de término (ou a de todos os conjuntos) já passou.
+- Resultado é o tipo que a campanha busca. Cliques ou impressões avulsos, sem gasto, não bastam para ela aparecer.
+- Com o botão ligado, os totais do topo incluem essas campanhas. "Campanhas ativas" continua contando só as ativas.
+- O botão fica gravado no navegador, como o período e as contas escolhidas.
+
 ## Como os números são calculados
 
 - **Campanhas ativas**: `effective_status = ACTIVE`. A Meta mantém esse status após a data de término, então campanhas (ou todos os conjuntos) já encerradas pela data são desconsideradas. As que não têm nenhum conjunto ativo aparecem com o aviso "Sem conjunto ativo".
-- **Totais**: consideram as campanhas ativas agora. O gasto de campanhas pausadas ou encerradas não entra no investimento total, que por isso pode ser menor que o da conta no Gerenciador.
+- **Totais**: consideram as campanhas ativas agora. As inativas só entram com o botão de inativas ligado; sem ele, o investimento total pode ser menor que o da conta no Gerenciador.
 - **Resultado**: vem do campo oficial `results`, com a atribuição do conjunto de anúncios. Sem ele, o painel usa a meta de otimização do conjunto e lê **uma única** ação correspondente, sem somar ações equivalentes. Se os conjuntos tiverem metas diferentes, aparece "Vários tipos" e você pode escolher o tipo em **Configurar**.
-- **Custo por resultado**: valor oficial da Meta quando disponível; senão, investimento dividido pelos resultados. Alcance e impressões usam custo por mil.
+- **Custo por resultado**: valor oficial da Meta quando disponível; senão, investimento dividido pelos resultados. Alcance e impressões usam custo por mil. Sem gasto, aparece "N/A".
+- **CPC e CTR**: consideram cliques no link. As versões com todos os cliques são métricas separadas.
+- **Orçamento**: valor atual da campanha. Quando ele fica nos conjuntos, é a soma dos conjuntos ligados. Diário e vitalício não são somados entre si.
+- **"N/A"**: a Meta não informou o dado. Zero só aparece quando ela informou zero.
 - **Custo médio consolidado**: investimento dividido pelos resultados, por tipo de resultado e moeda.
 - **Cores**: comparam o custo em centavos. Sem resultados, a bolinha é cinza. Limites globais valem para contas em reais; em outra moeda, defina limites na campanha.
 - **Períodos**: "Hoje", "Ontem" e os demais seguem o fuso de cada conta. "Últimos 7 dias" e "Últimos 30 dias" terminam ontem, como no Gerenciador. A Meta fornece até 37 meses.
 
 ## Atualização e cache
 
-Os dados ficam em cache por conta e período: 10 minutos para períodos que incluem hoje e 6 horas para períodos encerrados (ajustável em `cache`). O botão **Atualizar dados** consulta a Meta na hora, no máximo uma vez por minuto por conta. Com a página aberta, o painel verifica novidades a cada 15 minutos.
+Os dados ficam em cache por conta e período: 10 minutos para períodos que incluem hoje e 6 horas para períodos encerrados (ajustável em `cache`). A consulta de inativas tem cache próprio de 10 minutos em qualquer período, porque depende do status atual. O botão **Atualizar dados** consulta a Meta na hora, no máximo uma vez por minuto por conta. Com a página aberta, o painel verifica novidades a cada 15 minutos.
 
 Se a Meta falhar, os últimos dados continuam visíveis com o aviso "Dados desatualizados". Quando ela limita as consultas, o painel espera o tempo indicado.
 
@@ -165,19 +199,17 @@ api.php           API usada pela interface
 install.php       instalação pelo navegador
 assets/           CSS, JavaScript, fonte e ícone
 app/Meta/         comunicação com a Meta: versão, cliente HTTP, erros, consultas
-app/Metrics/      períodos, tipos de resultado, normalização e classificação
+app/Metrics/      catálogo de métricas, status, períodos, tipos de resultado, normalização e classificação
 app/Repository/   consultas ao banco
 app/Service/      regras de contas e do painel, incluindo o cache
 app/Http/         API JSON usada pela interface
 app/Support/      configuração, criptografia, banco, logs, proteção de acesso
 bin/              utilitários de linha de comando
 config/           exemplo de configuração
-database/         schema.sql
+database/         schema.sql e migrations/
 storage/logs/     log de erros
 tests/            testes e simulador da API (nunca usados em produção)
 ```
-
-Para incluir campanhas pausadas no futuro, passe outros status a `MetaAdsService::campaigns()`, ajuste `DashboardService::running()` e use uma chave de cache por status.
 
 ## Testes (desenvolvimento)
 

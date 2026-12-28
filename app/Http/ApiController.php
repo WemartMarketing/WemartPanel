@@ -12,9 +12,11 @@ use Wemart\Painel\Metrics\Classifier;
 use Wemart\Painel\Repository\AccountRepository;
 use Wemart\Painel\Repository\CacheRepository;
 use Wemart\Painel\Repository\ClassificationRepository;
+use Wemart\Painel\Repository\SettingsRepository;
 use Wemart\Painel\Repository\SyncLogRepository;
 use Wemart\Painel\Service\AccountService;
 use Wemart\Painel\Service\DashboardService;
+use Wemart\Painel\Service\PanelService;
 use Wemart\Painel\Support\AccessGuard;
 use Wemart\Painel\Support\Config;
 use Wemart\Painel\Support\Crypto;
@@ -26,8 +28,8 @@ use Wemart\Painel\Support\UserError;
 /** API JSON consumida pelo próprio painel (api.php?action=...). */
 final class ApiController
 {
-    private const READ = ['accounts.list', 'accounts.log', 'dashboard.load', 'classification.get'];
-    private const WRITE = ['accounts.create', 'accounts.update', 'accounts.check', 'accounts.delete', 'classification.save', 'campaign.save'];
+    private const READ = ['accounts.list', 'accounts.log', 'dashboard.load', 'classification.get', 'panel.get'];
+    private const WRITE = ['accounts.create', 'accounts.update', 'accounts.check', 'accounts.delete', 'classification.save', 'campaign.save', 'panel.save'];
 
     public static function run(): void
     {
@@ -68,12 +70,14 @@ final class ApiController
         $log = new SyncLogRepository($pdo);
         $meta = new MetaAdsService(new MetaClient(new CurlTransport()));
         $accountService = new AccountService($accounts, $log, $meta, new Crypto((string) Config::get('encryption_key', '')));
-        $dashboard = new DashboardService($accounts, $classification, new CacheRepository($pdo), $log, $meta, $accountService);
+        $cache = new CacheRepository($pdo);
+        $panel = new PanelService(new SettingsRepository($pdo), $cache);
+        $dashboard = new DashboardService($accounts, $classification, $cache, $log, $meta, $accountService);
         $id = (int) (is_scalar($input['id'] ?? null) ? $input['id'] : 0);
 
         switch ($action) {
             case 'accounts.list':
-                return ['accounts' => $accountService->list(), 'access_protected' => AccessGuard::isProtected()];
+                return ['accounts' => $accountService->list(), 'access_protected' => AccessGuard::isProtected(), 'columns' => $panel->columns()];
             case 'accounts.log':
                 return $log->recent($id);
             case 'accounts.create':
@@ -86,9 +90,13 @@ final class ApiController
                 $accountService->delete($id);
                 return null;
             case 'dashboard.load':
-                return $dashboard->load($id, self::query('preset'), self::query('since'), self::query('until'), self::query('refresh') === '1');
+                return $dashboard->load($id, self::query('preset'), self::query('since'), self::query('until'), self::query('refresh') === '1', self::query('inactive') === '1');
             case 'classification.get':
                 return ['global' => $classification->globalLimits(), 'campaigns' => $dashboard->campaignLimits()];
+            case 'panel.get':
+                return $panel->editor();
+            case 'panel.save':
+                return $panel->save($input);
             case 'classification.save':
                 $limits = Classifier::validate($input);
                 $classification->saveGlobal($limits);

@@ -1,6 +1,6 @@
 /**
  * Consolida as contas carregadas. O custo médio é investimento ÷ resultados do MESMO tipo
- * (e da mesma moeda), nunca a média dos custos das campanhas.
+ * (e da mesma moeda), nunca a média dos custos das campanhas. As inativas entram quando exibidas.
  */
 export function summarize(accounts) {
   const spend = new Map();
@@ -8,10 +8,10 @@ export function summarize(accounts) {
   let activeCampaigns = 0;
   let untyped = 0;
 
-  for (const { account, campaigns, has_campaign_data: hasCampaigns } of accounts) {
+  for (const { account, campaigns, inactive_campaigns: inactive, has_campaign_data: hasCampaigns } of accounts) {
     if (!hasCampaigns) continue;
     activeCampaigns += campaigns.length;
-    for (const campaign of campaigns) {
+    for (const campaign of [...campaigns, ...(inactive ?? [])]) {
       if (campaign.spend === null) continue;
       spend.set(account.currency, (spend.get(account.currency) ?? 0) + campaign.spend);
       if (!campaign.result_type || campaign.results === null) {

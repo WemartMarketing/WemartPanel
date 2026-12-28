@@ -5,7 +5,7 @@ declare(strict_types=1);
 use Wemart\Painel\Meta\MetaAdsService;
 use Wemart\Painel\Meta\MetaApiException;
 use Wemart\Painel\Meta\MetaClient;
-use Wemart\Painel\Metrics\{Classifier, MetricsNormalizer, Period, ResultTypes};
+use Wemart\Painel\Metrics\{Classifier, MetricCatalog, MetricsNormalizer, Period, ResultTypes};
 use Wemart\Painel\Service\DashboardService;
 use Wemart\Painel\Support\{Config, Crypto, Logger, Money, UserError};
 use Wemart\Painel\Tests\FakeGraph;
@@ -209,6 +209,35 @@ test('verificação da conexão', static function (): void {
     same('missing_ads_read', throws(MetaApiException::class, static fn () => $verify(FakeGraph::TOKEN_NO_SCOPE))->metaCode);
     same('permission', throws(MetaApiException::class, static fn () => $verify(FakeGraph::TOKEN_NO_ACCOUNT))->category);
     same('permission', throws(MetaApiException::class, static fn () => $verify(FakeGraph::TOKEN, '999999'))->category);
+});
+
+test('catálogo de métricas é completo e coerente', static function (): void {
+    $catalog = MetricCatalog::all();
+    same(['Resultados', 'Custo por resultado', 'CPM', 'CPC', 'CTR', 'Valor gasto', 'Orçamento'], array_map(static fn ($id) => $catalog[$id]['label'], MetricCatalog::DEFAULTS));
+    same(count($catalog), count(array_unique(array_column($catalog, 'label'))), 'rótulos repetidos:');
+    foreach ($catalog as $id => $metric) {
+        same(true, $metric['label'] !== '' && $metric['description'] !== '' && in_array('campaign', $metric['levels'], true), $id);
+        same(true, in_array($metric['unit'], ['money', 'percent', 'number', 'decimal', 'multiplier', 'text', 'date'], true), $id);
+    }
+    same(null, MetricCatalog::find('action:lead'));
+    same(null, MetricCatalog::find('action:link_click'));
+    same('Conversão personalizada 555', MetricCatalog::find('action:offsite_conversion.custom.555')['label']);
+});
+
+test('métricas calculadas e ausentes', static function (): void {
+    $values = static function (?array $row, array $campaign = [], string $currency = 'BRL'): array {
+        return MetricCatalog::values($campaign, $row, MetricsNormalizer::normalize($campaign, $row), 'Ativa', $currency);
+    };
+    $row = $values(['spend' => '50', 'impressions' => '10000', 'inline_link_clicks' => '0']);
+    same([5.0, 0.0, false, false], [$row['cpm'], $row['ctr'], isset($row['cpc']), isset($row['purchase'])]);
+    same(['budget_type' => null, 'status' => 'Ativa'], ['budget_type' => $values(null)['budget_type'] ?? null, 'status' => $values(null)['status']]);
+    $budget = static fn (array $campaign, string $currency = 'BRL') => $values(null, $campaign, $currency)['budget'] ?? null;
+    same(1500.5, $budget(['daily_budget' => '150050']));
+    same(5000.0, $budget(['lifetime_budget' => '5000'], 'JPY'));
+    $adset = static fn (string $status, array $extra) => ['status' => $status] + $extra;
+    same(30.0, $budget(['adsets' => [$adset('ACTIVE', ['daily_budget' => '1000']), $adset('ACTIVE', ['daily_budget' => '2000']), $adset('PAUSED', ['daily_budget' => '9000'])]]));
+    same(null, $budget(['adsets' => [$adset('ACTIVE', ['daily_budget' => '1000']), $adset('ACTIVE', ['lifetime_budget' => '2000'])]]), 'diário e vitalício não se somam:');
+    same('2026-11-01', $values(null, ['start_time' => '2026-11-01T23:30:00-0300'])['start_date']);
 });
 
 test('nenhum segredo nos arquivos versionáveis', static function (): void {

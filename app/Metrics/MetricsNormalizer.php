@@ -129,6 +129,10 @@ final class MetricsNormalizer
 
     private static function cost(?string $key, ?float $spend, ?float $results, ?float $official): ?float
     {
+        // Sem gasto não existe custo: dividir daria um "R$ 0,00" enganoso.
+        if ($spend === null || $spend <= 0) {
+            return null;
+        }
         if ($key === null || $results === null || $results <= 0) {
             return null;
         }

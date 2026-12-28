@@ -4,12 +4,19 @@ declare(strict_types=1);
 
 namespace Wemart\Painel\Meta;
 
+use Wemart\Painel\Metrics\CampaignStatus;
+use Wemart\Painel\Metrics\MetricCatalog;
+
 /** Consultas de negócio à Marketing API. */
 final class MetaAdsService
 {
     private const INSIGHTS_CHUNK = 50;
+    private const IDS_CHUNK = 25;
+    private const REQUIRED_FIELDS = ['campaign_id', 'spend', 'actions'];
 
     private MetaClient $client;
+    /** @var string[] campos que a Meta recusou nesta requisição */
+    private array $rejectedFields = [];
 
     public function __construct(MetaClient $client)
     {
@@ -95,17 +102,37 @@ final class MetaAdsService
             'effective_status' => $statuses,
         ], $token, 50);
 
-        foreach ($campaigns as &$campaign) {
-            $adsets = (array) ($campaign['adsets']['data'] ?? []);
-            if (isset($campaign['adsets']['paging']['next'])) {
-                $adsets = $this->client->getAll(MetaApi::adsets((string) $campaign['id']), [
-                    'fields' => 'id,effective_status,optimization_goal,destination_type,end_time,promoted_object',
-                ], $token);
+        return array_map(fn (array $campaign) => $this->withAdsets($campaign, $token), $campaigns);
+    }
+
+    /**
+     * Situação atual e configuração de campanhas específicas, inclusive arquivadas ou excluídas.
+     *
+     * @param string[] $ids
+     * @return array<int,array<string,mixed>>
+     */
+    public function campaignsByIds(array $ids, string $token): array
+    {
+        $campaigns = [];
+        foreach (array_chunk($ids, self::IDS_CHUNK) as $chunk) {
+            foreach ($this->client->get('', ['ids' => implode(',', $chunk), 'fields' => MetaApi::CAMPAIGN_FIELDS], $token) as $campaign) {
+                if (is_array($campaign) && isset($campaign['id'])) {
+                    $campaigns[] = $this->withAdsets($campaign, $token);
+                }
             }
-            $campaign['adsets'] = $adsets;
         }
-        unset($campaign);
         return $campaigns;
+    }
+
+    /** Troca a página de conjuntos embutida na campanha pela lista completa. */
+    private function withAdsets(array $campaign, string $token): array
+    {
+        $adsets = (array) ($campaign['adsets']['data'] ?? []);
+        if (isset($campaign['adsets']['paging']['next'])) {
+            $adsets = $this->client->getAll(MetaApi::adsets((string) $campaign['id']), ['fields' => MetaApi::ADSET_FIELDS], $token);
+        }
+        $campaign['adsets'] = $adsets;
+        return $campaign;
     }
 
     /**
@@ -116,43 +143,59 @@ final class MetaAdsService
      */
     public function insights(string $accountId, string $token, array $campaignIds, string $since, string $until): array
     {
-        $fields = MetaApi::INSIGHT_FIELDS;
-        // A Meta restringe métricas de alcance (únicas) em períodos com mais de 13 meses.
-        if (strtotime($since . ' UTC') < strtotime('-13 months')) {
-            $fields = array_values(array_diff($fields, ['reach']));
-        }
-
         $rows = [];
         foreach (array_chunk($campaignIds, self::INSIGHTS_CHUNK) as $chunk) {
-            foreach ($this->insightsPage($accountId, $token, $chunk, $since, $until, $fields) as $row) {
-                $rows[(string) $row['campaign_id']] = $row;
-            }
+            $rows += $this->insightRows($accountId, $token, ['field' => 'campaign.id', 'operator' => 'IN', 'value' => array_values($chunk)], $since, $until);
         }
         return $rows;
     }
 
-    /** @return array<int,array<string,mixed>> */
-    private function insightsPage(string $accountId, string $token, array $ids, string $since, string $until, array &$fields): array
+    /**
+     * Métricas de todas as campanhas com atividade no período, em qualquer status.
+     * Sem o filtro explícito, a Meta omite as arquivadas e excluídas.
+     *
+     * @return array<string,array<string,mixed>> indexado pelo ID da campanha
+     */
+    public function activity(string $accountId, string $token, string $since, string $until): array
     {
-        $params = [
-            'level' => 'campaign',
-            'fields' => implode(',', $fields),
-            'time_range' => ['since' => $since, 'until' => $until],
-            'filtering' => [['field' => 'campaign.id', 'operator' => 'IN', 'value' => array_values($ids)]],
-            // Mesma atribuição configurada no conjunto de anúncios (igual ao Gerenciador de Anúncios).
-            'use_unified_attribution_setting' => 'true',
-        ];
-        try {
-            return $this->client->getAll(MetaApi::insights($accountId), $params, $token);
-        } catch (MetaApiException $e) {
-            // Contas sem o campo oficial "results" usam a interpretação de "actions".
-            $rejected = $e->category === 'invalid' && strncmp($e->metaCode, '100', 3) === 0 && preg_match('/\b(cost_per_result|results)\b/', $e->detail) === 1;
-            if (!$rejected || !in_array('results', $fields, true)) {
-                throw $e;
-            }
-            $fields = array_values(array_diff($fields, ['results', 'cost_per_result']));
-            $params['fields'] = implode(',', $fields);
-            return $this->client->getAll(MetaApi::insights($accountId), $params, $token);
+        return $this->insightRows($accountId, $token, ['field' => 'campaign.effective_status', 'operator' => 'IN', 'value' => CampaignStatus::ALL], $since, $until);
+    }
+
+    /** @return array<string,array<string,mixed>> */
+    private function insightRows(string $accountId, string $token, array $filter, string $since, string $until): array
+    {
+        $fields = array_diff(MetricCatalog::insightFields(), $this->rejectedFields);
+        // A Meta restringe métricas de alcance (únicas) em períodos com mais de 13 meses.
+        if (strtotime($since . ' UTC') < strtotime('-13 months')) {
+            $fields = array_diff($fields, ['reach', 'frequency']);
         }
+        while (true) {
+            try {
+                $items = $this->client->getAll(MetaApi::insights($accountId), [
+                    'level' => 'campaign',
+                    'fields' => implode(',', $fields),
+                    'time_range' => ['since' => $since, 'until' => $until],
+                    'filtering' => [$filter],
+                    // Mesma atribuição configurada no conjunto de anúncios (igual ao Gerenciador de Anúncios).
+                    'use_unified_attribution_setting' => 'true',
+                ], $token);
+                break;
+            } catch (MetaApiException $e) {
+                // Um campo recusado não pode derrubar a consulta: ele sai e a métrica aparece como "N/A".
+                $rejected = $e->category === 'invalid' && strncmp($e->metaCode, '100', 3) === 0
+                    ? array_filter(array_diff($fields, self::REQUIRED_FIELDS), static fn (string $field): bool => preg_match('/\b' . $field . '\b/', $e->detail) === 1)
+                    : [];
+                if ($rejected === []) {
+                    throw $e;
+                }
+                $this->rejectedFields = array_merge($this->rejectedFields, $rejected);
+                $fields = array_diff($fields, $rejected);
+            }
+        }
+        $rows = [];
+        foreach ($items as $row) {
+            $rows[(string) $row['campaign_id']] = $row;
+        }
+        return $rows;
     }
 }
