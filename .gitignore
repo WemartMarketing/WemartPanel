@@ -1,0 +1,31 @@
+# Segredos e configuração local (nunca versionar)
+/config/config.php
+/wemart-panel-config.php
+.env
+.env.*
+.htpasswd
+
+# Arquivos gerados em execução
+/storage/logs/*
+!/storage/logs/.gitkeep
+*.log
+error_log
+
+# Arquivos criados pelo cPanel (MultiPHP INI Editor)
+php.ini
+.user.ini
+
+# Dumps e backups de banco
+*.sql.gz
+/database/*
+!/database/schema.sql
+!/database/.htaccess
+
+# Ambiente de desenvolvimento
+/vendor/
+/node_modules/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,37 @@
+DirectoryIndex index.php
+
+# Necessário para a proteção por senha (http_auth) quando o PHP roda em CGI/FPM.
+<IfModule mod_setenvif.c>
+    SetEnvIf Authorization "(.+)" HTTP_AUTHORIZATION=$1
+</IfModule>
+
+# Desliga regras herdadas da raiz do repositório.
+<IfModule mod_rewrite.c>
+    RewriteEngine Off
+</IfModule>
+
+<FilesMatch "(^\.|\.(md|sql|log|ini|lock|sh|bak|old|dist)$|^error_log$)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<IfModule mod_mime.c>
+    AddType font/woff2 .woff2
+    AddType text/javascript .js
+</IfModule>
+
+# O navegador sempre revalida CSS/JS, então um "git pull" aparece na hora.
+<IfModule mod_headers.c>
+    <FilesMatch "\.(js|css)$">
+        Header set Cache-Control "no-cache"
+    </FilesMatch>
+    <FilesMatch "\.(woff2|svg|png)$">
+        Header set Cache-Control "public, max-age=604800"
+    </FilesMatch>
+    Header set X-Content-Type-Options "nosniff"
+</IfModule>
